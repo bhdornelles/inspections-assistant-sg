@@ -16,25 +16,35 @@ import android.util.Log
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 
 /**
- * Uma captura por pedido: cria VirtualDisplay, espera pelo primeiro frame válido, liberta recursos.
- *
- * Notas de robustez:
- * - Em muitos devices, o primeiro frame chega apenas via callback [ImageReader.OnImageAvailableListener].
- * - Largura/altura pares evitam problemas em alguns encoders/drivers.
- * - Largura do [Bitmap] alinha com `rowStride / pixelStride` antes de [Bitmap.copyPixelsFromBuffer].
+ * Captura de tela com sessão persistente de [VirtualDisplay] para evitar criar uma nova
+ * instância em cada frame. Alguns Androids revogam a projeção quando `createVirtualDisplay`
+ * é chamado repetidamente no mesmo token.
  */
 object ScreenshotManager {
 
     private const val TAG = "ScreenshotManager"
     private const val JPEG_QUALITY = 72
     private const val MAX_CAPTURE_DIMENSION = 960
-    private const val CAPTURE_TIMEOUT_MS = 3500L
+    private const val CAPTURE_TIMEOUT_MS = 1200L
+    private const val POLL_INTERVAL_MS = 35L
+
+    private data class CaptureSession(
+        val projection: MediaProjection,
+        val imageReader: ImageReader,
+        val virtualDisplay: VirtualDisplay,
+        val thread: HandlerThread,
+        val width: Int,
+        val height: Int,
+    )
+
+    private val sessionLock = Any()
+    @Volatile
+    private var session: CaptureSession? = null
+    @Volatile
+    private var sessionGeneration: Long = 0L
 
     /**
      * Captura o ecrã como [Bitmap] em coordenadas do frame (útil p.ex. com ML Kit OCR).
@@ -62,6 +72,13 @@ object ScreenshotManager {
         }
     }
 
+    fun onProjectionStopped() {
+        synchronized(sessionLock) {
+            closeSessionLocked(session)
+            session = null
+        }
+    }
+
     private fun captureFrameToBitmap(
         context: Context,
         projection: MediaProjection,
@@ -71,86 +88,170 @@ object ScreenshotManager {
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(metrics)
-        var w = metrics.widthPixels
-        var h = metrics.heightPixels
+        var targetW = metrics.widthPixels
+        var targetH = metrics.heightPixels
         val density = metrics.densityDpi.takeIf { it > 0 } ?: DisplayMetrics.DENSITY_DEFAULT
-        if (w <= 0 || h <= 0) {
-            Log.e(TAG, "invalid display size $w x $h")
+        if (targetW <= 0 || targetH <= 0) {
+            Log.e(TAG, "invalid display size $targetW x $targetH")
             return null
         }
+        targetW = evenPositive(targetW)
+        targetH = evenPositive(targetH)
 
-        if (maxDisplayLongestSide > 0) {
-            val maxSide = maxOf(w, h)
-            if (maxSide > maxDisplayLongestSide) {
-                val scale = maxDisplayLongestSide.toFloat() / maxSide
-                w = (w * scale).toInt().coerceAtLeast(1)
-                h = (h * scale).toInt().coerceAtLeast(1)
-            }
-        }
-        w = evenPositive(w)
-        h = evenPositive(h)
-
-        val imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
-        var virtualDisplay: VirtualDisplay? = null
-        val thread = HandlerThread("safeguard_capture").apply { start() }
-        val bgHandler = Handler(thread.looper)
         return try {
-            virtualDisplay = projection.createVirtualDisplay(
-                "safeguard_screenshot",
-                w,
-                h,
-                density,
-                /* flags = */ 0,
-                imageReader.surface,
-                null,
-                bgHandler,
-            )
-
-            val latch = CountDownLatch(1)
-            val captured = AtomicReference<Image?>(null)
-            imageReader.setOnImageAvailableListener({ reader ->
-                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                // Mantém apenas o primeiro frame que chegar; fecha frames extra.
-                if (captured.compareAndSet(null, img)) {
-                    latch.countDown()
-                } else {
-                    img.close()
-                }
-            }, bgHandler)
-
-            val ok = latch.await(CAPTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            val image = captured.get()
-            if (!ok || image == null) {
-                Log.e(TAG, "timeout waiting image (${w}x${h}) captureOn=${ScreenCaptureHolder.hasProjection()}")
+            val s = ensureSession(projection, targetW, targetH, density) ?: return null
+            val image = awaitLatestImage(s.imageReader, CAPTURE_TIMEOUT_MS)
+            if (image == null) {
+                Log.e(
+                    TAG,
+                    "timeout waiting image (${s.width}x${s.height}) captureOn=${ScreenCaptureHolder.hasProjection()}",
+                )
                 return null
             }
             try {
-                imageToBitmap(image) ?: run {
+                val raw = imageToBitmap(image) ?: run {
                     Log.e(TAG, "imageToBitmap returned null")
                     null
                 }
+                if (raw == null) return null
+                maybeScaleDown(raw, maxDisplayLongestSide)
             } finally {
                 image.close()
             }
+        } catch (e: SecurityException) {
+            Log.e(
+                TAG,
+                "capture security failure (invalid projection/token) msg=${e.message}",
+                e,
+            )
+            closeSessionIfMatches(projection)
+            null
         } catch (e: Exception) {
             Log.e(TAG, "capture failed", e)
+            closeSessionIfMatches(projection)
             null
-        } finally {
-            try {
-                virtualDisplay?.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "release VirtualDisplay", e)
+        }
+    }
+
+    private fun ensureSession(
+        projection: MediaProjection,
+        width: Int,
+        height: Int,
+        density: Int,
+    ): CaptureSession? {
+        synchronized(sessionLock) {
+            val current = session
+            if (current != null && current.projection === projection) {
+                if (current.width != width || current.height != height) {
+                    Log.i(
+                        TAG,
+                        "reusing capture session generation=$sessionGeneration despite size change " +
+                            "requested=${width}x$height current=${current.width}x${current.height}",
+                    )
+                }
+                return current
             }
-            try {
-                imageReader.close()
+            closeSessionLocked(current)
+            session = null
+            val thread = HandlerThread("safeguard_capture").apply { start() }
+            val bgHandler = Handler(thread.looper)
+            return try {
+                val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+                val virtualDisplay = projection.createVirtualDisplay(
+                    "safeguard_screenshot",
+                    width,
+                    height,
+                    density,
+                    /* flags = */ 0,
+                    imageReader.surface,
+                    null,
+                    bgHandler,
+                ) ?: throw IllegalStateException("createVirtualDisplay returned null")
+                CaptureSession(
+                    projection = projection,
+                    imageReader = imageReader,
+                    virtualDisplay = virtualDisplay,
+                    thread = thread,
+                    width = width,
+                    height = height,
+                ).also { created ->
+                    session = created
+                    sessionGeneration++
+                    Log.i(
+                        TAG,
+                        "created capture session generation=$sessionGeneration size=${width}x$height",
+                    )
+                }
+            } catch (e: SecurityException) {
+                try {
+                    thread.quitSafely()
+                } catch (_: Exception) {
+                }
+                Log.e(TAG, "createVirtualDisplay denied msg=${e.message}", e)
+                null
             } catch (e: Exception) {
-                Log.w(TAG, "close ImageReader", e)
-            }
-            try {
-                thread.quitSafely()
-            } catch (_: Exception) {
+                try {
+                    thread.quitSafely()
+                } catch (_: Exception) {
+                }
+                Log.e(TAG, "createVirtualDisplay failed", e)
+                null
             }
         }
+    }
+
+    private fun awaitLatestImage(reader: ImageReader, timeoutMs: Long): Image? {
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            val img = runCatching { reader.acquireLatestImage() }.getOrNull()
+            if (img != null) return img
+            Thread.sleep(POLL_INTERVAL_MS)
+        }
+        return null
+    }
+
+    private fun maybeScaleDown(bitmap: Bitmap, maxLongestSide: Int): Bitmap {
+        if (maxLongestSide <= 0) return bitmap
+        val w = bitmap.width
+        val h = bitmap.height
+        val longest = maxOf(w, h)
+        if (longest <= maxLongestSide) return bitmap
+        val scale = maxLongestSide.toFloat() / longest.toFloat()
+        val nw = (w * scale).toInt().coerceAtLeast(1)
+        val nh = (h * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(bitmap, nw, nh, true)
+        if (scaled !== bitmap) {
+            bitmap.recycle()
+        }
+        return scaled
+    }
+
+    private fun closeSessionIfMatches(projection: MediaProjection) {
+        synchronized(sessionLock) {
+            val current = session ?: return
+            if (current.projection !== projection) return
+            closeSessionLocked(current)
+            session = null
+        }
+    }
+
+    private fun closeSessionLocked(s: CaptureSession?) {
+        if (s == null) return
+        try {
+            s.virtualDisplay.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "release VirtualDisplay", e)
+        }
+        try {
+            s.imageReader.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "close ImageReader", e)
+        }
+        try {
+            s.thread.quitSafely()
+        } catch (_: Exception) {
+        }
+        Log.i(TAG, "closed capture session size=${s.width}x${s.height}")
     }
 
     private fun evenPositive(n: Int): Int {

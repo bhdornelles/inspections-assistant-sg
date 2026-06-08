@@ -28,7 +28,7 @@ object InspectionDecisionEngine {
     @Suppress("SameReturnValue", "ComplexMethod")
     private fun quickAnswerFiOccupied(blob: String): String? {
         // Com orquestrador + leitura frágil, heurísticas por palavras soltas geravam cliques errados.
-        // FI Ocupado: use form_field_answers_fi_occupied.json e IA; aqui só bloqueamos nada (null).
+        // FI Ocupado: use fi_occupied.json; aqui só bloqueamos nada (null).
         if (blob.contains("grass height")) return null
         if (blob.contains("lawn") && blob.contains("yard") && blob.contains("conditions")) return null
         if (blob.contains("roof conditions") || blob.contains("roof condition")) return null

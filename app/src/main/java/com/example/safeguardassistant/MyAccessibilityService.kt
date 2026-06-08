@@ -100,6 +100,50 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Toque absoluto por coordenada de tela (pixels reais), usado como fallback.
+     * Deve ser chamado em thread de fundo.
+     */
+    fun tapByScreenPoint(x: Float, y: Float): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Log.w(TAG, "tapByScreenPoint: chame a partir de uma thread em segundo plano")
+            return false
+        }
+        val latch = CountDownLatch(1)
+        val completed = AtomicBoolean(false)
+        Handler(Looper.getMainLooper()).post {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            val w = metrics.widthPixels.toFloat().coerceAtLeast(1f)
+            val h = metrics.heightPixels.toFloat().coerceAtLeast(1f)
+            val px = x.coerceIn(0f, w - 1f)
+            val py = y.coerceIn(0f, h - 1f)
+            val path = Path().apply { moveTo(px, py) }
+            val stroke = GestureDescription.StrokeDescription(path, 0, 85)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val ok = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        completed.set(true)
+                        latch.countDown()
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        completed.set(false)
+                        latch.countDown()
+                    }
+                },
+                null,
+            )
+            if (!ok) latch.countDown()
+        }
+        val waited = latch.await(4, TimeUnit.SECONDS)
+        return waited && completed.get()
+    }
+
+    /**
      * *Swipe* de ([fromX],[fromY]) a ([toX],[toY]) em percentagem do ecrã (0–100). Thread de fundo.
      */
     fun swipeByPercent(
@@ -282,7 +326,14 @@ class MyAccessibilityService : AccessibilityService() {
                 val w = scratch.width()
                 val h = scratch.height()
                 val hasBox = w > 0 && h > 0
-                val include = hasBox && (label.isNotEmpty() || n.isCheckable || n.isEditable)
+                val include = hasBox && (
+                    label.isNotEmpty() ||
+                        n.isCheckable ||
+                        n.isChecked ||
+                        n.isSelected ||
+                        n.isEditable ||
+                        n.isClickable
+                    )
                 if (include) {
                     val display = when {
                         t.isNotEmpty() -> t
@@ -407,7 +458,7 @@ class MyAccessibilityService : AccessibilityService() {
 
         val root = rootInActiveWindow ?: return false
         return try {
-            val questionNode = findFirstNodeContainingAny(root, needles) ?: return false
+            val questionNode = findBestNodeContainingAny(root, needles, requireUnambiguous = true) ?: return false
             try {
                 // Sobe até um container razoável e procura a resposta dentro dele.
                 var scope: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(questionNode)
@@ -442,7 +493,7 @@ class MyAccessibilityService : AccessibilityService() {
 
         val root = rootInActiveWindow ?: return false
         return try {
-            val applyNode = findFirstNodeContainingAny(root, listOf("apply")) ?: return false
+            val applyNode = findBestNodeContainingAny(root, listOf("apply"), requireUnambiguous = false) ?: return false
             try {
                 var scope: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(applyNode)
                 var hops = 0
@@ -476,7 +527,7 @@ class MyAccessibilityService : AccessibilityService() {
 
         val root = rootInActiveWindow ?: return false
         return try {
-            val questionNode = findFirstNodeContainingAny(root, needles) ?: return false
+            val questionNode = findBestNodeContainingAny(root, needles, requireUnambiguous = true) ?: return false
             try {
                 var scope: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(questionNode)
                 var hops = 0
@@ -531,9 +582,9 @@ class MyAccessibilityService : AccessibilityService() {
             needsReview = true,
         )
         return try {
-            val questionNode = findFirstNodeContainingAny(root, needles) ?: return FormRuleAssessment(
+            val questionNode = findBestNodeContainingAny(root, needles, requireUnambiguous = true) ?: return FormRuleAssessment(
                 canClick = false,
-                log = "assess: question node not found -> needs_review",
+                log = "assess: question node missing/ambiguous -> needs_review",
                 needsReview = true,
             )
             try {
@@ -709,6 +760,46 @@ class MyAccessibilityService : AccessibilityService() {
                 target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             } finally {
                 target.recycle()
+            }
+        } finally {
+            root.recycle()
+        }
+    }
+
+    /**
+     * Define texto apenas no campo editável do mesmo bloco visual da pergunta.
+     * Evita preencher o primeiro EditText semelhante encontrado na janela inteira.
+     */
+    fun setTextNearQuestion(
+        questionMatchAny: List<String>,
+        blockBounds: Rect,
+        value: String,
+    ): Boolean {
+        val v = value.trim()
+        if (v.isEmpty()) return false
+        val needles = questionMatchAny.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        if (needles.isEmpty()) return false
+
+        val root = rootInActiveWindow ?: return false
+        return try {
+            val questionNode = findBestNodeContainingAny(root, needles, requireUnambiguous = true) ?: return false
+            try {
+                var scope: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(questionNode)
+                var hops = 0
+                while (scope != null && hops < 4) {
+                    val target = findEditableInScope(scope, blockBounds)
+                    if (target != null) {
+                        scope.recycle()
+                        return trySetText(target, v)
+                    }
+                    val parent = scope.parent
+                    scope.recycle()
+                    scope = parent
+                    hops++
+                }
+                false
+            } finally {
+                questionNode.recycle()
             }
         } finally {
             root.recycle()
@@ -904,6 +995,87 @@ class MyAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private data class NodeMatch(
+        val node: AccessibilityNodeInfo,
+        val score: Int,
+        val bagLen: Int,
+    )
+
+    private fun findBestNodeContainingAny(
+        root: AccessibilityNodeInfo,
+        needles: List<String>,
+        requireUnambiguous: Boolean,
+    ): AccessibilityNodeInfo? {
+        if (needles.isEmpty()) return null
+        val matches = ArrayList<NodeMatch>(16)
+        collectNodeMatches(root, needles, matches, cap = 28)
+        if (matches.isEmpty()) return null
+        val ordered = matches.sortedWith(
+            compareByDescending<NodeMatch> { it.score }
+                .thenBy { it.bagLen },
+        )
+        val top = ordered.first()
+        val second = ordered.getOrNull(1)
+        val ambiguous = second != null &&
+            second.score == top.score &&
+            kotlin.math.abs(second.bagLen - top.bagLen) <= 24
+        // recicla todos menos o eleito
+        for (m in matches) {
+            if (m.node != top.node) m.node.recycle()
+        }
+        if (requireUnambiguous && ambiguous) {
+            top.node.recycle()
+            return null
+        }
+        return top.node
+    }
+
+    private fun collectNodeMatches(
+        node: AccessibilityNodeInfo,
+        needles: List<String>,
+        out: MutableList<NodeMatch>,
+        cap: Int,
+    ) {
+        if (out.size >= cap) return
+        val bag = buildNodeBag(node)
+        if (bag.isNotBlank()) {
+            var score = 0
+            for (n in needles) {
+                if (n.isBlank()) continue
+                if (bag == n) score += 8
+                else if (bag.startsWith(n)) score += 5
+                else if (bag.contains(n)) score += 3
+            }
+            if (score > 0) {
+                out.add(
+                    NodeMatch(
+                        node = AccessibilityNodeInfo.obtain(node),
+                        score = score,
+                        bagLen = bag.length,
+                    ),
+                )
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectNodeMatches(child, needles, out, cap)
+            child.recycle()
+            if (out.size >= cap) return
+        }
+    }
+
+    private fun buildNodeBag(node: AccessibilityNodeInfo): String {
+        return buildString {
+            append(node.text?.toString().orEmpty())
+            append('\n')
+            append(node.contentDescription?.toString().orEmpty())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                append('\n')
+                append(node.hintText?.toString().orEmpty())
+            }
+        }.trim().lowercase()
+    }
+
     private fun tryClickAnswerInside(scope: AccessibilityNodeInfo, answer: String): Boolean {
         val matches = mutableListOf<AccessibilityNodeInfo>()
         findNodesWithText(scope, answer, matches)
@@ -965,5 +1137,76 @@ class MyAccessibilityService : AccessibilityService() {
             if (found != null) return found
         }
         return null
+    }
+
+    private fun trySetText(target: AccessibilityNodeInfo, value: String): Boolean {
+        return try {
+            if (target.isFocusable) target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } finally {
+            target.recycle()
+        }
+    }
+
+    private data class EditableCandidate(
+        val node: AccessibilityNodeInfo,
+        val score: Int,
+    )
+
+    private fun findEditableInScope(
+        scope: AccessibilityNodeInfo,
+        blockBounds: Rect,
+    ): AccessibilityNodeInfo? {
+        val matches = ArrayList<EditableCandidate>(8)
+        collectEditableCandidates(scope, blockBounds, matches, cap = 12)
+        if (matches.isEmpty()) return null
+        val best = matches.maxByOrNull { it.score } ?: return null
+        for (m in matches) {
+            if (m.node != best.node) m.node.recycle()
+        }
+        return best.node
+    }
+
+    private fun collectEditableCandidates(
+        node: AccessibilityNodeInfo,
+        blockBounds: Rect,
+        out: MutableList<EditableCandidate>,
+        cap: Int,
+    ) {
+        if (out.size >= cap) return
+        val cls = node.className?.toString().orEmpty()
+        val isEditable = (node.isEditable || cls.contains("Edit", ignoreCase = true)) && node.isEnabled
+        if (isEditable) {
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val intersects = Rect.intersects(bounds, blockBounds)
+            val verticalDistance = when {
+                bounds.bottom < blockBounds.top -> blockBounds.top - bounds.bottom
+                bounds.top > blockBounds.bottom -> bounds.top - blockBounds.bottom
+                else -> 0
+            }
+            val horizontalDistance = when {
+                bounds.right < blockBounds.left -> blockBounds.left - bounds.right
+                bounds.left > blockBounds.right -> bounds.left - blockBounds.right
+                else -> 0
+            }
+            val score = when {
+                intersects -> 1000 - verticalDistance - horizontalDistance
+                verticalDistance <= 72 && horizontalDistance <= 96 -> 700 - verticalDistance - horizontalDistance
+                else -> -1
+            }
+            if (score >= 0) {
+                out.add(EditableCandidate(AccessibilityNodeInfo.obtain(node), score))
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectEditableCandidates(child, blockBounds, out, cap)
+            child.recycle()
+            if (out.size >= cap) return
+        }
     }
 }

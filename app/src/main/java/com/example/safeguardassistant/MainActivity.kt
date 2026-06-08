@@ -10,20 +10,26 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import com.example.safeguardassistant.databinding.ActivityMainBinding
+import com.example.safeguardassistant.form.FormDemonstrationRecorder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val learningProfile = InspectionProfile.FI_OCCUPIED
+    private val projectionStartSequence = AtomicLong(0L)
 
     private val overlayPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -45,14 +51,17 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.screen_capture_denied, Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
+        val startToken = buildProjectionStartToken(result.resultCode)
         ContextCompat.startForegroundService(
             this,
             Intent(this, MediaProjectionCaptureService::class.java).apply {
                 action = MediaProjectionCaptureService.ACTION_START
                 putExtra(MediaProjectionCaptureService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(MediaProjectionCaptureService.EXTRA_DATA, result.data)
+                putExtra(MediaProjectionCaptureService.EXTRA_START_TOKEN, startToken)
             },
         )
+        Log.i(TAG, "requested media projection start token=$startToken")
         Toast.makeText(this, R.string.screen_capture_granted, Toast.LENGTH_SHORT).show()
         // O serviço cria/grava a MediaProjection de forma assíncrona; revalida o status.
         updateStatusUi()
@@ -72,6 +81,10 @@ class MainActivity : AppCompatActivity() {
         binding.buttonOpenOcrTest.setOnClickListener {
             startActivity(Intent(this, OcrTestActivity::class.java))
         }
+        binding.buttonLearningStartTrainMode.setOnClickListener { enableTrainingMode() }
+        binding.buttonLearningStopRecording.setOnClickListener { pauseRecording() }
+        binding.buttonLearningTrainNow.setOnClickListener { trainNow() }
+        binding.buttonLearningTestMode.setOnClickListener { enableTestMode() }
         binding.buttonLogin.setOnClickListener { onLoginClick() }
         binding.buttonRegister.setOnClickListener { onRegisterClick() }
         binding.buttonLogout.setOnClickListener {
@@ -79,13 +92,74 @@ class MainActivity : AppCompatActivity() {
             updateAuthStatus()
             Toast.makeText(this, R.string.auth_logout_ok, Toast.LENGTH_SHORT).show()
         }
+        updateLearningUi()
     }
 
     override fun onResume() {
         super.onResume()
         updateStatusUi()
         updateAuthStatus()
+        updateLearningUi()
         maybeStartOverlay()
+    }
+
+    private fun updateLearningUi() {
+        val observeOnly = FormDemonstrationRecorder.shouldObserveOnly(this, learningProfile)
+        val recordingOn = FormDemonstrationRecorder.isRecordingEnabled(this, learningProfile)
+        binding.textLearningModeStatus.text = getString(
+            R.string.learning_mode_status,
+            getString(if (observeOnly) R.string.learning_mode_train else R.string.learning_mode_test),
+        )
+        binding.textLearningRecordStatus.text = getString(
+            R.string.learning_record_status,
+            getString(if (recordingOn) R.string.learning_record_on else R.string.learning_record_off),
+        )
+    }
+
+    private fun enableTrainingMode() {
+        FormDemonstrationRecorder.setObserveOnly(this, learningProfile, enabled = true)
+        FormDemonstrationRecorder.setRecordingEnabled(this, learningProfile, enabled = true)
+        updateLearningUi()
+        Toast.makeText(this, R.string.learning_toast_train_mode, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun pauseRecording() {
+        FormDemonstrationRecorder.setRecordingEnabled(this, learningProfile, enabled = false)
+        updateLearningUi()
+        Toast.makeText(this, R.string.learning_toast_record_paused, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun enableTestMode() {
+        FormDemonstrationRecorder.setObserveOnly(this, learningProfile, enabled = false)
+        FormDemonstrationRecorder.setRecordingEnabled(this, learningProfile, enabled = false)
+        updateLearningUi()
+        Toast.makeText(this, R.string.learning_toast_test_mode, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun trainNow() {
+        Toast.makeText(this, R.string.learning_toast_training_started, Toast.LENGTH_SHORT).show()
+        val app = applicationContext
+        ioExecutor.execute {
+            val snapshot = FormDemonstrationRecorder.trainNow(app, learningProfile, minSamples = 2)
+            mainHandler.post {
+                if (!snapshot.train.ok) {
+                    Toast.makeText(this, R.string.learning_toast_training_failed, Toast.LENGTH_LONG).show()
+                    updateLearningUi()
+                    return@post
+                }
+                Toast.makeText(
+                    this,
+                    getString(
+                        R.string.learning_toast_training_result,
+                        snapshot.train.ok.toString(),
+                        snapshot.eval.samples,
+                        snapshot.eval.accuracy * 100f,
+                    ),
+                    Toast.LENGTH_LONG,
+                ).show()
+                updateLearningUi()
+            }
+        }
     }
 
     private fun onLoginClick() {
@@ -245,9 +319,15 @@ class MainActivity : AppCompatActivity() {
                 action = MediaProjectionCaptureService.ACTION_STOP
             },
         )
-        ScreenCaptureHolder.clear()
+        Log.i(TAG, "requested media projection stop")
         Toast.makeText(this, R.string.screen_capture_cleared, Toast.LENGTH_SHORT).show()
-        updateStatusUi()
+        mainHandler.postDelayed({ updateStatusUi() }, 200L)
+        mainHandler.postDelayed({ updateStatusUi() }, 900L)
+    }
+
+    private fun buildProjectionStartToken(resultCode: Int): String {
+        val seq = projectionStartSequence.incrementAndGet()
+        return "$resultCode-${SystemClock.elapsedRealtime()}-$seq"
     }
 
     private fun maybeStartOverlay() {
@@ -265,5 +345,9 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         ioExecutor.shutdown()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val TAG = "MainActivity"
     }
 }

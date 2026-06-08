@@ -48,7 +48,7 @@ object AiClient {
 
     private fun loadFiOccupiedRulesJson(context: Context): String =
         runCatching {
-            context.resources.openRawResource(R.raw.fi_occupied_rules).bufferedReader().use { it.readText() }
+            context.resources.openRawResource(R.raw.fi_occupied).bufferedReader().use { it.readText() }
         }.getOrDefault("{}")
 
     private fun buildSystemPrompt(profile: InspectionProfile, rulesJson: String): String =

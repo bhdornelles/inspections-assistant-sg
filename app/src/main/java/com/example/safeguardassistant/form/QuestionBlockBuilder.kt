@@ -5,6 +5,8 @@ import com.example.safeguardassistant.OcrQuestionGrouper
 import com.example.safeguardassistant.OcrTextExtractor
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * [ScreenParser] + construção de [QuestionBlockF] a partir de grupos OCR + nós a11y.
@@ -24,6 +26,9 @@ object QuestionBlockBuilder {
     private val navIgnoreSubstrings = listOf(
         "survey", "queue", "stations", "station", "camera", "gallery",
         "label", "badge", "version", "v1.", "v2.",
+        "network issue", "app content hidden from screen share",
+        "assistente riosul", "passo 2:", "treino/teste",
+        "fi ocupado (teste)", "fi vago", "voltar", "fechar",
     )
 
     fun build(
@@ -130,13 +135,7 @@ object QuestionBlockBuilder {
             line.x + line.width.coerceAtLeast(1),
             line.y + line.height.coerceAtLeast(1),
         )
-        val hit = a11y.firstOrNull { a ->
-            val c = a.bounds
-            val acx = (c.left + c.right) / 2
-            val acy = (c.top + c.bottom) / 2
-            acx >= line.x - 4 && acx <= line.x + line.width + 4 &&
-                acy >= line.y - 4 && acy <= line.y + line.height + 4
-        }
+        val hit = findBestA11yForOptionLine(line, lb, a11y)
         return QuestionOptionF(
             label = lb,
             normalizedLabel = lb.lowercase(Locale.ROOT),
@@ -145,6 +144,54 @@ object QuestionBlockBuilder {
             clickable = hit?.isClickable == true,
             source = if (hit != null) SourceBlend.BLENDED else SourceBlend.OCR,
         )
+    }
+
+    private fun findBestA11yForOptionLine(
+        line: OcrTextExtractor.OcrTextLine,
+        label: String,
+        a11y: List<AccessibilityTextNode>,
+    ): AccessibilityTextNode? {
+        if (a11y.isEmpty()) return null
+        val lineLeft = line.x
+        val lineRight = line.x + line.width.coerceAtLeast(1)
+        val lineMidY = line.y + line.height.coerceAtLeast(1) / 2
+        val yTol = max(10, line.height.coerceAtLeast(1))
+        val leftTol = max(84, line.width.coerceAtLeast(1) * 2)
+        val rightTol = max(42, line.width.coerceAtLeast(1) / 2)
+
+        val candidates = a11y.filter { a ->
+            val b = a.bounds
+            val verticallyAligned = b.bottom >= line.y - yTol && b.top <= line.y + line.height + yTol
+            val horizontallyNear = b.left <= lineRight + rightTol && b.right >= lineLeft - leftTol
+            verticallyAligned && horizontallyNear
+        }
+        if (candidates.isEmpty()) return null
+
+        val labelNorm = label.lowercase(Locale.ROOT)
+        return candidates.maxByOrNull { a ->
+            val b = a.bounds
+            val midY = (b.top + b.bottom) / 2
+            val yPenalty = abs(midY - lineMidY).toFloat() * 0.8f
+            val leftDistance = abs(b.left - lineLeft).toFloat() * 0.08f
+            var score = 0f
+            val t = a.text.trim()
+            if (t.equals(label, true)) score += 70f
+            else if (t.contains(label, true) || label.contains(t, true)) score += 45f
+            if (b.right <= lineLeft + 10) score += 28f // típico checkbox/radio à esquerda
+            if (isLikelyChoiceControl(a)) score += 24f
+            if (a.isChecked || a.isSelected) score += 36f
+            if (a.isClickable) score += 10f
+            if (t.lowercase(Locale.ROOT) == labelNorm) score += 10f
+            score - yPenalty - leftDistance
+        }
+    }
+
+    private fun isLikelyChoiceControl(a: AccessibilityTextNode): Boolean {
+        val c = a.className?.lowercase(Locale.ROOT).orEmpty()
+        return c.contains("checkbox") ||
+            c.contains("radiobutton") ||
+            c.contains("compoundbutton") ||
+            c.contains("toggle")
     }
 
     private fun inferInputType(

@@ -34,7 +34,15 @@ object OcrQuestionGrouper {
     /**
      * Textos a ignorar (UI genérica / ruído).
      */
-    private val ignoredExact = setOf("required", "camera", "gallery", "apply", "select", "ok")
+    private val ignoredExact = setOf("camera", "gallery", "apply", "ok")
+    private val ignoredContains = listOf(
+        "network issue",
+        "app content hidden from screen share",
+        "assistente riosul",
+        "passo 2:",
+        "treino/teste",
+        "fi ocupado (teste)",
+    )
 
     /** Padrões de pergunta conhecidas (contém, case insensitive). */
     private val knownQuestionSubstrings: List<String> = listOf(
@@ -44,6 +52,22 @@ object OcrQuestionGrouper {
         "complete this inspection",
         "property located in a control",
         "we need evidence of this interaction",
+        "did someone answer the door",
+        "occupancy status",
+        "occupied by",
+        "verified by",
+        "for sale by",
+        "neighborhood condition",
+        "high vandalism area",
+        "is there a fence on the property",
+        "pool present",
+        "hot tub present",
+        "is electric on",
+        "is gas on",
+        "is water on",
+        "exterior condition",
+        "condition rating for this property",
+        "emergency conditions present on departure",
     )
 
     /**
@@ -113,6 +137,8 @@ object OcrQuestionGrouper {
         if (t.isEmpty()) return true
         val low = t.lowercase()
         if (low in ignoredExact) return true
+        if (ignoredContains.any { low.contains(it) }) return true
+        if (low == "required") return false
         if (t.length <= 2 && t.all { it.isLetterOrDigit() || it == '*' }) return true
         return false
     }

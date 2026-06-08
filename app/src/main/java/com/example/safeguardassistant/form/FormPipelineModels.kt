@@ -61,6 +61,12 @@ data class QuestionOptionF(
     val source: SourceBlend = SourceBlend.OCR,
 )
 
+/**
+ * Cor do badge "Required" detectada visualmente no screenshot.
+ * [RED] = precisa de resposta, [GREEN] = já respondida, [UNKNOWN] = não detectado.
+ */
+enum class RequiredBadgeColor { RED, GREEN, UNKNOWN }
+
 data class QuestionBlockF(
     val id: String,
     val questionText: String,
@@ -77,6 +83,8 @@ data class QuestionBlockF(
     val blockConfidence: Float = 0.7f,
     val source: SourceBlend = SourceBlend.OCR,
     val ocrLinesInBand: List<OcrTextExtractor.OcrTextLine> = emptyList(),
+    /** Cor do badge Required detectada pelo [AnswerStateDetector]. */
+    var requiredBadgeColor: RequiredBadgeColor = RequiredBadgeColor.UNKNOWN,
 )
 
 enum class AnswerStatus {
@@ -141,5 +149,33 @@ sealed class PlannedAction {
     data class NoOp(
         val reason: String,
     ) : PlannedAction()
+}
+
+/**
+ * Exemplo de demonstração observado no app para treino supervisionado.
+ * O `answer` representa a escolha final verificada no bloco.
+ */
+data class DemonstrationExample(
+    val profile: String,
+    val questionText: String,
+    val questionKey: String,
+    val options: List<String>,
+    val answer: String,
+    val inputType: String,
+    val required: Boolean,
+    val blockFingerprint: String,
+    val contextTokens: List<String>,
+    val verified: Boolean = true,
+    val source: String = "observed",
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+data class LearnedPrediction(
+    val answer: String?,
+    val confidence: Float,
+    val modelVersion: String?,
+    val source: String = "none",
+) {
+    val hasAnswer: Boolean get() = !answer.isNullOrBlank()
 }
 

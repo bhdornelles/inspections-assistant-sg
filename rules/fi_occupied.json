@@ -2,7 +2,6 @@
   "name": "FI Occupied",
   "work_codes": ["FI", "FIRCKR", "FIR", "PRSALE", "FIAFF"],
   "scenario": "occupied",
-  "skip_if_already_filled": true,
   "only_fill_required_red": true,
   "never_overwrite_existing_answer": true,
   "answers": {
@@ -15,13 +14,15 @@
     "Occupancy Status": "Occupied",
     "Occupied By": "Unknown",
     "Verified By": "Direct Contact",
-    "We need evidence of this interaction, what did they specifically say?": "That they will contact the mortgage",
+    "We need evidence of this interaction, what did they specifically say?": "That they live in the property",
     "Are there any citations, violations or notices posted?": "No",
     "For Sale By": "Not For Sale",
     "Neighborhood Condition": "Stable",
     "High Vandalism Area": "No",
     "Is this property comparable to others in the neighborhood?": "Yes",
     "Is there a fence on the property?": "No",
+    "Garage / Car Port Secure": "Yes",
+    "Is the roof tarped on departure?": "No",
     "Do any of the following roof conditions exist?": "None",
     "Outbuilding Type": "None",
     "Pool Present": "No",
@@ -33,17 +34,15 @@
     "Is Electric On": "Unknown",
     "Is Gas On": "Unknown",
     "Is Water On": "Unknown",
+    "On departure, is there any Trash on the Exterior of the Property?": "No",
     "Do any of the following exterior conditions exist?": "None",
+    "Is property/unit being maintained?": "Yes",
+    "Personal Property": "No",
+    "Any new damages?": "No",
     "Exterior Condition": "Good",
+    "Exterior Condition Reason": "Minor wear",
+    "Is there broken glass?": "No",
     "Using the Uniform Appraisal Data (UAD) Definitions, provide a Condition Rating for this property.": "C1 Great Condition",
     "Are there any emergency conditions present on departure?": "No"
-  },
-  "do_not_change_if_filled": [
-    "Completed Date",
-    "Building Type",
-    "Construction Type",
-    "Color",
-    "Garage Type",
-    "Property Value"
-  ]
+  }
 }

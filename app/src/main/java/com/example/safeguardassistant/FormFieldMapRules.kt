@@ -6,23 +6,19 @@ import org.json.JSONObject
 import java.util.Locale
 
 /**
- * Respostas mapeáveis a partir de ficheiros raw por perfil. Entre regras candidatas: primeiro a
- * cuja pergunta ([matchAll]) aparece **mais cedo** na leitura (de cima para baixo), depois
- * [priority], depois tamanho do *match* e *id*.
+ * Regras de preenchimento carregadas de um único arquivo:
+ * `res/raw/fi_occupied.json`.
  *
- * Em **debug**, o serviço de acessibilidade pode acrescentar ` @@package:id/...` ao texto lido;
- * podes usar um fragmento desse id em [matchAll] se for estável na app alvo.
+ * Após o reset, só o perfil FI_OCCUPIED possui automação por regra.
  */
 object FormFieldMapRules {
 
     private const val TAG = "FormFieldMap"
     private const val LONG_PHRASE_MIN = 18
 
-    private fun resIdForProfile(profile: InspectionProfile): Int = when (profile) {
-        InspectionProfile.E26RNN -> R.raw.form_field_answers_e26rnn
-        InspectionProfile.FI_OCCUPIED -> R.raw.form_field_answers_fi_occupied
-        InspectionProfile.FI_VACANT -> R.raw.form_field_answers_fi_vacant
-        InspectionProfile.DF -> R.raw.form_field_answers_fi_occupied
+    private fun resIdForProfile(profile: InspectionProfile): Int? = when (profile) {
+        InspectionProfile.FI_OCCUPIED -> R.raw.fi_occupied
+        else -> null
     }
 
     @Volatile
@@ -31,7 +27,6 @@ object FormFieldMapRules {
     private data class Rule(
         val id: String,
         val priority: Int,
-        val profileFilter: Set<String>,
         val matchAll: List<String>,
         val clickText: String,
         val shortOptionExactLine: Boolean,
@@ -54,29 +49,46 @@ object FormFieldMapRules {
         }
         val out = ArrayList<Rule>()
         val root = JSONObject(s)
-        val arr = root.optJSONArray("mappings") ?: return emptyList()
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("id", "rule_$i")
-            val priority = o.optInt("priority", 0)
-            val profArr = o.optJSONArray("profiles")
-            val profSet = if (profArr == null) emptySet() else (0 until profArr.length())
-                .map { profArr.getString(it) }
-                .toSet()
-            val marr = o.optJSONArray("matchAll")
-            if (marr == null) continue
-            val matches = (0 until marr.length())
-                .map { marr.getString(it) }
-            val click = o.optString("clickText", "")
-            if (matches.isEmpty() || click.isBlank()) continue
-            out += Rule(
-                id = id,
-                priority = priority,
-                profileFilter = profSet,
-                matchAll = matches,
-                clickText = click.trim(),
-                shortOptionExactLine = o.optBoolean("shortOptionExactLine", false),
-            )
+        val arr = root.optJSONArray("mappings")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "rule_$i")
+                val priority = o.optInt("priority", 0)
+                val marr = o.optJSONArray("matchAll")
+                if (marr == null) continue
+                val matches = (0 until marr.length())
+                    .map { marr.getString(it) }
+                    .filter { it.isNotBlank() }
+                val click = o.optString("clickText", "")
+                if (matches.isEmpty() || click.isBlank()) continue
+                out += Rule(
+                    id = id,
+                    priority = priority,
+                    matchAll = matches,
+                    clickText = click.trim(),
+                    shortOptionExactLine = o.optBoolean("shortOptionExactLine", false),
+                )
+            }
+        } else {
+            // Fallback para o novo formato canônico (answers por pergunta).
+            val answers = root.optJSONObject("answers")
+            if (answers != null) {
+                val keys = answers.keys()
+                var idx = 0
+                while (keys.hasNext()) {
+                    val question = keys.next().trim()
+                    val answer = answers.optString(question, "").trim()
+                    if (question.isEmpty() || answer.isEmpty()) continue
+                    out += Rule(
+                        id = "fi_occupied_${idx++}",
+                        priority = 0,
+                        matchAll = listOf(question),
+                        clickText = answer,
+                        shortOptionExactLine = answer.length <= 2,
+                    )
+                }
+            }
         }
         cacheByResId = cacheByResId + (resId to out)
         return out
@@ -85,19 +97,20 @@ object FormFieldMapRules {
     fun findMatch(context: Context, visibleTexts: List<String>, profile: InspectionProfile): MatchResult? {
         if (visibleTexts.isEmpty()) return null
         val app = context.applicationContext
-        val resId = resIdForProfile(profile)
+        val resId = resIdForProfile(profile) ?: return null
         val rules = loadRules(app, resId)
         if (rules.isEmpty()) return null
 
-        val pName = profile.name
         val screenBlob = buildBlob(visibleTexts)
         val linesLower = visibleTexts.map { it.trim().lowercase(Locale.ROOT) }
 
-        val candidates = rules.asSequence()
-            .filter { r -> r.profileFilter.isEmpty() || pName in r.profileFilter }
-            .filter { r -> r.matchAll.all { phrase -> phraseMatchesScreen(phrase, linesLower, screenBlob) } }
-            .mapNotNull { r -> if (optionOnScreen(r.clickText, visibleTexts, r)) r else null }
-            .toList()
+        val candidates = candidateRules(
+            rules = rules,
+            visibleTexts = visibleTexts,
+            linesLower = linesLower,
+            screenBlob = screenBlob,
+            requireOptionOnScreen = true,
+        )
         if (candidates.isEmpty()) return null
 
         val best = candidates
@@ -118,6 +131,47 @@ object FormFieldMapRules {
     }
 
     /**
+     * Match por âncora de pergunta, sem exigir opção visível.
+     * Útil para campos TEXT/NUMBER e para casos em que OCR não capturou o rótulo da opção.
+     */
+    fun findMatchByQuestionOnly(
+        context: Context,
+        visibleTexts: List<String>,
+        profile: InspectionProfile,
+    ): MatchResult? {
+        if (visibleTexts.isEmpty()) return null
+        val app = context.applicationContext
+        val resId = resIdForProfile(profile) ?: return null
+        val rules = loadRules(app, resId)
+        if (rules.isEmpty()) return null
+
+        val screenBlob = buildBlob(visibleTexts)
+        val linesLower = visibleTexts.map { it.trim().lowercase(Locale.ROOT) }
+        val candidates = candidateRules(
+            rules = rules,
+            visibleTexts = visibleTexts,
+            linesLower = linesLower,
+            screenBlob = screenBlob,
+            requireOptionOnScreen = false,
+        )
+        if (candidates.isEmpty()) return null
+        val best = candidates
+            .minWith(
+                compareBy<Rule>(
+                    { anchorIndexForRule(it, linesLower, screenBlob) },
+                )
+                    .thenByDescending { it.priority }
+                    .thenByDescending { it.matchAll.joinToString().length }
+                    .thenByDescending { it.id },
+            )
+        Log.d(
+            TAG,
+            "question-only matched id=${best.id} clickText=${best.clickText} anchorLine=${anchorIndexForRule(best, linesLower, screenBlob)}",
+        )
+        return toMatchResult(best, linesLower, screenBlob)
+    }
+
+    /**
      * Todas as regras candidatas, ordenadas (a mesma ordem que [findMatch] – primeiro = mais prioritária
      * para a mesma tela: âncora Y, [priority], especificidade).
      */
@@ -128,19 +182,20 @@ object FormFieldMapRules {
     ): List<MatchResult> {
         if (visibleTexts.isEmpty()) return emptyList()
         val app = context.applicationContext
-        val resId = resIdForProfile(profile)
+        val resId = resIdForProfile(profile) ?: return emptyList()
         val rules = loadRules(app, resId)
         if (rules.isEmpty()) return emptyList()
 
-        val pName = profile.name
         val screenBlob = buildBlob(visibleTexts)
         val linesLower = visibleTexts.map { it.trim().lowercase(Locale.ROOT) }
 
-        val candidates = rules.asSequence()
-            .filter { r -> r.profileFilter.isEmpty() || pName in r.profileFilter }
-            .filter { r -> r.matchAll.all { phrase -> phraseMatchesScreen(phrase, linesLower, screenBlob) } }
-            .mapNotNull { r -> if (optionOnScreen(r.clickText, visibleTexts, r)) r else null }
-            .toList()
+        val candidates = candidateRules(
+            rules = rules,
+            visibleTexts = visibleTexts,
+            linesLower = linesLower,
+            screenBlob = screenBlob,
+            requireOptionOnScreen = true,
+        )
         if (candidates.isEmpty()) return emptyList()
 
         return candidates
@@ -154,6 +209,17 @@ object FormFieldMapRules {
             )
             .map { toMatchResult(it, linesLower, screenBlob) }
     }
+
+    private fun candidateRules(
+        rules: List<Rule>,
+        visibleTexts: List<String>,
+        linesLower: List<String>,
+        screenBlob: String,
+        requireOptionOnScreen: Boolean,
+    ): List<Rule> = rules.asSequence()
+        .filter { r -> r.matchAll.all { phrase -> phraseMatchesScreen(phrase, linesLower, screenBlob) } }
+        .filter { r -> !requireOptionOnScreen || optionOnScreen(r.clickText, visibleTexts, r) }
+        .toList()
 
     private fun toMatchResult(
         best: Rule,

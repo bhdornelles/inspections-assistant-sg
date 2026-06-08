@@ -3,24 +3,52 @@ package com.example.safeguardassistant.form
 object QuestionPrioritySelector {
 
     /**
-     * 1) Required + [AnswerStatus.UNANSWERED]
-     * 2) Primeiro sem resposta (não incerto)
+     * Candidatos em ordem de prioridade (topo → baixo):
+     * - Modo estrito: só Required RED + UNANSWERED
+     * - Modo normal: Required RED, depois Required UNKNOWN, depois opcionais
      */
-    fun selectNextToFill(blocks: List<QuestionBlockF>): QuestionBlockF? {
+    fun selectNextToFill(
+        blocks: List<QuestionBlockF>,
+        onlyRequiredRed: Boolean = false,
+    ): QuestionBlockF? = orderedCandidates(blocks, onlyRequiredRed).firstOrNull()
+
+    fun orderedCandidates(
+        blocks: List<QuestionBlockF>,
+        onlyRequiredRed: Boolean = false,
+    ): List<QuestionBlockF> {
         val sorted = blocks.sortedBy { it.bounds.top }
-        sorted.firstOrNull { it.required && it.answerState == AnswerStatus.UNANSWERED }
-            ?.let { return it }
-        return sorted.firstOrNull { it.answerState == AnswerStatus.UNANSWERED }
+        val requiredRed = sorted.filter {
+            it.required &&
+                it.answerState == AnswerStatus.UNANSWERED &&
+                it.requiredBadgeColor == RequiredBadgeColor.RED
+        }
+        if (onlyRequiredRed) return requiredRed
+
+        val requiredUnknown = sorted.filter {
+            it.required &&
+                it.answerState == AnswerStatus.UNANSWERED &&
+                it.requiredBadgeColor == RequiredBadgeColor.UNKNOWN
+        }
+        val optional = sorted.filter { !it.required && it.answerState == AnswerStatus.UNANSWERED }
+        return requiredRed + requiredUnknown + optional
     }
 
-    fun allAnsweredOrHandled(blocks: List<QuestionBlockF>): Boolean {
+    /** Tela tratada quando não há Required RED pendente (modo estrito). */
+    fun allAnsweredOrHandled(
+        blocks: List<QuestionBlockF>,
+        onlyRequiredRed: Boolean = false,
+    ): Boolean {
         if (blocks.isEmpty()) return true
+        if (onlyRequiredRed) {
+            return blocks.none {
+                it.required &&
+                    it.answerState == AnswerStatus.UNANSWERED &&
+                    it.requiredBadgeColor == RequiredBadgeColor.RED
+            }
+        }
         return blocks.all {
             it.answerState == AnswerStatus.ANSWERED ||
                 it.answerState == AnswerStatus.UNCERTAIN
         }
     }
-
-    fun hasRequiredUncertain(blocks: List<QuestionBlockF>): Boolean =
-        blocks.any { it.required && it.answerState == AnswerStatus.UNCERTAIN }
 }

@@ -1,14 +1,11 @@
 package com.example.safeguardassistant.form
 
 import android.content.Context
-import com.example.safeguardassistant.FormFieldMapRules
 import com.example.safeguardassistant.FormFillHeuristics
-import com.example.safeguardassistant.FormFillPolicies
 import com.example.safeguardassistant.InspectionProfile
 import com.example.safeguardassistant.MyAccessibilityService
 import com.example.safeguardassistant.NextQuestionNavigation
 import com.example.safeguardassistant.OcrTextExtractor
-import com.example.safeguardassistant.UiClickSafety
 
 sealed class FormStepResult {
     data class Clicked(val label: String, val modalOpen: Boolean) : FormStepResult()
@@ -18,8 +15,7 @@ sealed class FormStepResult {
 }
 
 /**
- * Um ciclo: captura unificada → blocos (várias perguntas) → estado → prioridade
- * → [FormRuleEngine] → [ActionPlanner] → [FormActionExecutor].
+ * Loop badge-first: Required RED (top→bottom) → resolver JSON → ação → scroll.
  */
 object FormFillPipeline {
 
@@ -32,195 +28,112 @@ object FormFillPipeline {
         bitmap: android.graphics.Bitmap?,
         bitmapW: Int,
         bitmapH: Int,
-        fullScreenBlob: String,
+        @Suppress("UNUSED_PARAMETER") fullScreenBlob: String,
         isApplyModalOpen: Boolean,
         onFeedback: (String, Long) -> Unit,
     ): FormStepResult {
         if (readLinesForRules.isEmpty()) return FormStepResult.NoAction
-        val onlyRequired = FormFillPolicies.onlyFillRequiredEnabled(profile, appContext)
-        val policy = FormFillPolicies.forProfile(appContext, profile)
-        val snapshot = ScreenSnapshotProvider.capture(
-            appContext, service, ocrLines, bitmap,
-        )
-        val blocks = QuestionBlockBuilder.build(snapshot)
-        if (blocks.isEmpty()) {
-            return FormStepResult.NoAction
-        }
-        AnswerStateDetector.applyAll(
-            service = service,
-            blocks = blocks,
-            a11y = snapshot.accessibilityNodes,
-            ocrLinesRaw = snapshot.ocrLines.map { it.line },
-            screenshot = snapshot.screenshot,
-        )
-        FormPipelineLog.screen(
-            snapshot.accessibilityNodes.size,
-            snapshot.ocrLines.size,
-            blocks.size,
-        )
+
+        val w = bitmapW.coerceAtLeast(1)
+        val h = bitmapH.coerceAtLeast(1)
+        val blocks = BadgeScanner.scan(ocrLines, bitmap, w, h)
+        if (blocks.isEmpty()) return FormStepResult.NoAction
+
+        FormPipelineLog.mode(profile.name, observeOnly = false, strictLearnedMode = false)
+        FormPipelineLog.screen(0, ocrLines.size, blocks.size)
         blocks.forEachIndexed { i, b -> FormPipelineLog.block(i, b) }
-        if (FormFillHeuristics.shouldStopAtCommentsSection(readLinesForRules)) {
+
+        if (isApplyModalOpen && service.clickByText("Apply")) {
+            FormPipelineLog.action("Flow", "modal Apply clicked", FormPipelineLog.SRC_ORCHESTRATOR_APPLY)
+            return FormStepResult.Clicked("Apply", true)
+        }
+
+        val hasRed = BadgeScanner.hasRedPending(blocks)
+        if (FormFillHeuristics.shouldStopAtCommentsSection(readLinesForRules) && !hasRed) {
             return FormStepResult.StopWithMessage("Comments / check-out: fim de automação.")
         }
-        if (QuestionPrioritySelector.hasRequiredUncertain(blocks)) {
-            FormPipelineLog.action("Priority", "required+UNCERTAIN", "safety")
-            return FormStepResult.NoAction
+
+        val pending = BadgeScanner.pendingRedTopToBottom(blocks)
+        if (pending.isEmpty()) {
+            return scrollForward(service, appContext, bitmap, blocks.size)
         }
-        var target = QuestionPrioritySelector.selectNextToFill(blocks)
-        if (target == null) {
-            if (QuestionPrioritySelector.allAnsweredOrHandled(blocks)) {
-                FormPipelineLog.action("Flow", "all visible blocks answered/skipped -> scroll down", "pipeline")
-                if (service.performScrollForward()) return FormStepResult.CardAdvanced
-                if (NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)) {
-                    return FormStepResult.CardAdvanced
-                }
-            }
-            return FormStepResult.NoAction
-        }
-        var lineSlice = target.textSliceForRuleMatching(readLinesForRules)
-        if (lineSlice.isEmpty()) {
-            lineSlice = target.textLinesForRuleEngine()
-        }
-        FormPipelineLog.binding(
-            blockId = target.id,
-            question = target.questionText,
-            lineCount = lineSlice.size,
-            detail = "block-local line slice",
-        )
+
         if (isApplyModalOpen) {
-            if (readLinesForRules.any { t -> t.contains("How was new address", true) && t.contains("verif", true) }) {
+            if (readLinesForRules.any { it.contains("How was new address", true) && it.contains("verif", true) }) {
                 return FormStepResult.StopWithMessage("Pergunta condicional de endereço no modal — revisão manual.")
             }
-            if (readLinesForRules.any { t -> t.contains("Why were you unable to complete this inspection", true) }) {
+            if (readLinesForRules.any { it.contains("Why were you unable to complete this inspection", true) }) {
                 return FormStepResult.StopWithMessage("Pergunta condicional 'why unable' — revisão manual.")
             }
         }
-        if (shouldDoNotChangeAndSkip(
-                appContext, profile, lineSlice, fullScreenBlob, target,
+
+        for (target in pending) {
+            FormPipelineLog.action(
+                "BADGE",
+                "RED q=\"${target.questionText.take(64)}\" y=${target.bounds.top}",
+                FormPipelineLog.SRC_PIPELINE,
             )
-        ) {
-            NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)
+            val resolved = AnswerResolver.resolve(appContext, profile, target)
+            if (resolved == null) {
+                FormPipelineLog.action(
+                    "Flow",
+                    "no JSON answer for q=${target.questionText.take(48)}",
+                    FormPipelineLog.SRC_ABSTAIN,
+                )
+                continue
+            }
+            FormPipelineLog.decision(
+                target.id,
+                resolved.questionKey,
+                resolved.answer,
+                "json_match kind=${resolved.kind}",
+                resolved.confidence,
+                source = FormPipelineLog.SRC_RULE_JSON,
+            )
+            val result = BlockActionRunner.execute(
+                appContext, service, target, resolved, profile, bitmap, onFeedback,
+            )
+            FormPipelineLog.verification(result.success, result.detail)
+            if (result.success) {
+                return FormStepResult.Clicked(resolved.answer, isApplyModalOpen)
+            }
+            // Falha real num RED com regra — não tentar outras perguntas no mesmo ecrã
+            // (evita alternar Change of Address ↔ Are you able… no mesmo ciclo).
+            FormPipelineLog.action(
+                "Flow",
+                "action failed on RED q=${target.questionText.take(48)} -> hold screen",
+                FormPipelineLog.SRC_GUARD,
+            )
+            return FormStepResult.NoAction
+        }
+
+        // RED visível mas nenhuma ação teve sucesso — não scrollar (retry no próximo ciclo).
+        if (hasRed) {
+            FormPipelineLog.action(
+                "Flow",
+                "RED pending on screen but action failed -> hold",
+                FormPipelineLog.SRC_GUARD,
+            )
+            return FormStepResult.NoAction
+        }
+        return scrollForward(service, appContext, bitmap, blocks.size)
+    }
+
+    private fun scrollForward(
+        service: MyAccessibilityService,
+        appContext: Context,
+        bitmap: android.graphics.Bitmap?,
+        blockCount: Int,
+    ): FormStepResult {
+        FormPipelineLog.action(
+            "Flow",
+            "no RED on screen ($blockCount blocks) -> scroll down",
+            FormPipelineLog.SRC_SCROLL,
+        )
+        if (service.performScrollForward()) return FormStepResult.CardAdvanced
+        if (NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)) {
             return FormStepResult.CardAdvanced
         }
-        when (val res = FormRuleEngine.resolve(
-            appContext, profile, target, lineSlice, fullScreenBlob,
-        )) {
-            is RuleResolution.Manual -> {
-                FormPipelineLog.decision(target.id, null, null, res.reason, 0.4f)
-                return FormStepResult.StopWithMessage(res.reason)
-            }
-            is RuleResolution.None -> {
-                if (QuestionPrioritySelector.allAnsweredOrHandled(blocks)) {
-                    FormPipelineLog.action("Flow", "all visible blocks answered/skipped -> scroll down", "pipeline")
-                    if (service.performScrollForward()) return FormStepResult.CardAdvanced
-                    if (NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)) return FormStepResult.CardAdvanced
-                }
-                return FormStepResult.NoAction
-            }
-            is RuleResolution.Matched -> {
-                FormPipelineLog.binding(
-                    blockId = target.id,
-                    question = target.questionText,
-                    lineCount = lineSlice.size,
-                    detail = "matched rule=${res.ruleId} formMatch=${res.formMatch?.id}",
-                )
-                if (isApplyModalOpen) {
-                    val cl = (res.answer as? RuleAnswer.ClickOption)?.label
-                    if (cl != null && MyAccessibilityService.isApplyModalAnsweredFor(service, cl)) {
-                        NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)
-                        return FormStepResult.CardAdvanced
-                    }
-                }
-                val mForRequired = res.formMatch?.matchAll ?: listOf(target.questionText)
-                if (!FormFillHeuristics.canApplyOnlyRequiredRule(onlyRequired, readLinesForRules, mForRequired, fullScreenBlob)
-                ) {
-                    NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)
-                    return FormStepResult.CardAdvanced
-                }
-                if (res.formMatch != null && FormFillPolicies.isDoNotChangeForRule(
-                        profile, res.formMatch.matchAll, appContext,
-                    )
-                ) {
-                    NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)
-                    return FormStepResult.CardAdvanced
-                }
-                val targetAnswer = when (val a = res.answer) {
-                    is RuleAnswer.ClickOption -> a.label
-                    is RuleAnswer.TypeText -> a.value
-                    is RuleAnswer.SelectDropdown -> a.value
-                    is RuleAnswer.ManualReview, is RuleAnswer.Skip -> null
-                }
-                FormPipelineLog.decision(target.id, res.ruleId, targetAnswer, "rule", 0.9f)
-                if (res.formMatch != null && res.answer is RuleAnswer.ClickOption) {
-                    val click = (res.answer as RuleAnswer.ClickOption).label
-                    val a = service.assessMappedRuleClick(
-                        res.formMatch.matchAll, click, policy.neverOverwriteExisting,
-                    )
-                    if (!a.canClick) {
-                        if (a.needsReview) {
-                            NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)
-                            return FormStepResult.CardAdvanced
-                        }
-                        return FormStepResult.NoAction
-                    }
-                } else if (res.answer is RuleAnswer.ClickOption) {
-                    val click = (res.answer as RuleAnswer.ClickOption).label
-                    if (FormFillHeuristics.shouldTrySkipAlreadySelected(click) && service.isLikelyAlreadySelected(click)) {
-                        NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)
-                        return FormStepResult.CardAdvanced
-                    }
-                    if (!UiClickSafety.shouldAttemptClick(click, lineSlice)) {
-                        NextQuestionNavigation.moveToNextQuestion(appContext, service, bitmap)
-                        return FormStepResult.CardAdvanced
-                    }
-                }
-                val w = if (bitmapW > 0) bitmapW else snapshot.width
-                val h = if (bitmapH > 0) bitmapH else snapshot.height
-                val plan = ActionPlanner.fromRule(res, target, w, h) ?: return FormStepResult.NoAction
-                if (plan is PlannedAction.ManualReview) {
-                    return FormStepResult.StopWithMessage(plan.reason)
-                }
-                when (plan) {
-                    is PlannedAction.TapOptionInBlock -> {
-                        val r = FormActionExecutor.execute(
-                            appContext, service, plan, profile, lineSlice, isApplyModalOpen, onFeedback,
-                        )
-                        FormPipelineLog.verification(r.success, r.detail)
-                        return if (r.success) {
-                            FormStepResult.Clicked(plan.optionLabel, isApplyModalOpen)
-                        } else {
-                            FormStepResult.NoAction
-                        }
-                    }
-                    is PlannedAction.TypeInBlock -> {
-                        val r = FormActionExecutor.execute(
-                            appContext, service, plan, profile, lineSlice, isApplyModalOpen, onFeedback,
-                        )
-                        FormPipelineLog.verification(r.success, r.detail)
-                        return if (r.success) {
-                            FormStepResult.Clicked(plan.value, false)
-                        } else {
-                            FormStepResult.NoAction
-                        }
-                    }
-                    else -> return FormStepResult.NoAction
-                }
-            }
-        }
+        return FormStepResult.NoAction
     }
-}
-
-private fun shouldDoNotChangeAndSkip(
-    appContext: Context,
-    profile: InspectionProfile,
-    lineSlice: List<String>,
-    @Suppress("UNUSED_PARAMETER") fullScreenBlob: String,
-    target: QuestionBlockF,
-): Boolean {
-    val m = FormFieldMapRules.findMatch(appContext, lineSlice, profile) ?: return false
-    if (!FormFillPolicies.isDoNotChangeForRule(profile, m.matchAll, appContext)) {
-        return false
-    }
-    FormPipelineLog.decision(target.id, m.id, m.clickText, "do_not_change_list", 1f)
-    return true
 }

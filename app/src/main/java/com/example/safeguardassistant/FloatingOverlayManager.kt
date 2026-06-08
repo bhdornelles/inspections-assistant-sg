@@ -21,6 +21,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.view.setPadding
+import com.example.safeguardassistant.form.FormDemonstrationRecorder
 import com.google.android.material.button.MaterialButton
 import java.util.concurrent.Executors
 
@@ -142,10 +143,35 @@ class FloatingOverlayManager(appContext: Context) {
         sheet.findViewById<MaterialButton>(R.id.btnFiOccupied).apply {
             text = InspectionProfile.FI_OCCUPIED.displayLabel
             setOnClickListener {
+                FormDemonstrationRecorder.setObserveOnly(
+                    appContext,
+                    InspectionProfile.FI_OCCUPIED,
+                    enabled = true,
+                )
+                FormDemonstrationRecorder.setRecordingEnabled(
+                    appContext,
+                    InspectionProfile.FI_OCCUPIED,
+                    enabled = true,
+                )
                 onProfileSelected(
                     requireNotNull(resolveInspectionProfile(InspectionFamily.FI, FiSituation.OCCUPIED)),
                 )
             }
+        }
+        sheet.findViewById<MaterialButton>(R.id.btnFiOccupiedTest).setOnClickListener {
+            FormDemonstrationRecorder.setObserveOnly(
+                appContext,
+                InspectionProfile.FI_OCCUPIED,
+                enabled = false,
+            )
+            FormDemonstrationRecorder.setRecordingEnabled(
+                appContext,
+                InspectionProfile.FI_OCCUPIED,
+                enabled = false,
+            )
+            onProfileSelected(
+                requireNotNull(resolveInspectionProfile(InspectionFamily.FI, FiSituation.OCCUPIED)),
+            )
         }
         sheet.findViewById<MaterialButton>(R.id.btnFiVacant).apply {
             text = InspectionProfile.FI_VACANT.displayLabel
@@ -199,6 +225,10 @@ class FloatingOverlayManager(appContext: Context) {
      * Mensagem visível por cima de qualquer app (ao contrário do Toast com applicationContext).
      */
     private fun showFeedbackBanner(message: String, durationMs: Long = 4000L) {
+        if (ScreenCaptureHolder.hasProjection()) {
+            Log.d(TAG, "feedback banner suppressed during screen capture: $message")
+            return
+        }
         dismissFeedbackBanner()
         val tv = TextView(themedContext).apply {
             text = message
@@ -230,7 +260,6 @@ class FloatingOverlayManager(appContext: Context) {
     private fun onProfileSelected(profile: InspectionProfile) {
         AppState.setProfile(profile)
         dismissPanel()
-        showFeedbackBanner(appContext.getString(R.string.feedback_processing), durationMs = 2500L)
 
         if (profile == InspectionProfile.FI_OCCUPIED && !ScreenCaptureHolder.hasProjection()) {
             // Evita falso alerta: a MediaProjection pode demorar a ficar disponível depois do "Autorizar captura".

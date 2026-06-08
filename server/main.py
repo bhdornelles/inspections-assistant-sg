@@ -63,6 +63,38 @@ def init_db() -> None:
             );
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS demonstrations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile TEXT NOT NULL,
+                question_text TEXT NOT NULL,
+                question_key TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                input_type TEXT NOT NULL,
+                required INTEGER NOT NULL DEFAULT 0,
+                block_fingerprint TEXT NOT NULL,
+                context_tokens_json TEXT NOT NULL,
+                verified INTEGER NOT NULL DEFAULT 1,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS model_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile TEXT NOT NULL,
+                version TEXT NOT NULL,
+                model_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
 
 
 def get_inspect_auth_mode() -> str:
@@ -122,6 +154,36 @@ class ApproveBody(BaseModel):
     @classmethod
     def ap_email_ok(cls, v: str) -> str:
         return v.strip().lower()
+
+
+class DemoExampleIn(BaseModel):
+    profile: str
+    questionText: str
+    questionKey: str
+    options: List[str]
+    answer: str
+    inputType: str
+    required: bool = False
+    blockFingerprint: str
+    contextTokens: List[str] = []
+    verified: bool = True
+    source: str = "observed"
+    timestampMs: Optional[int] = None
+
+
+class LearningTrainIn(BaseModel):
+    profile: str
+    minSamples: int = 2
+
+
+class LearningPredictIn(BaseModel):
+    profile: str
+    questionText: str
+    options: List[str]
+    inputType: str
+    required: bool = False
+    contextTokens: List[str] = []
+    minConfidence: float = 0.86
 
 
 # --- Auth helpers ---
@@ -395,6 +457,161 @@ Return JSON only on one line or a single JSON object:
     return system
 
 
+def _normalize_question_key(text: str) -> str:
+    t = (text or "").strip().lower()
+    t = re.sub(r"\?.*$", "", t)
+    t = re.sub(r"[^a-z0-9 ]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:140]
+
+
+def _load_active_model(conn: Any, profile: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        """
+        SELECT version, model_json
+        FROM model_versions
+        WHERE profile = ? AND is_active = 1
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (profile.upper().strip(),),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        model = json.loads(row["model_json"])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(model, dict):
+        return None
+    model["_version"] = row["version"]
+    return model
+
+
+def _build_policy_model(rows: List[sqlite3.Row], min_samples: int) -> Dict[str, Any]:
+    # Aprendizagem orientada a demonstrações mais recentes para evitar "memória antiga"
+    # dominar respostas recém-corrigidas pelo usuário.
+    recent_window = 12
+    min_required = max(1, min_samples)
+    grouped_question: Dict[str, List[sqlite3.Row]] = {}
+    grouped_fingerprint: Dict[str, List[sqlite3.Row]] = {}
+    for r in rows:
+        key = (r["question_key"] or "").strip()
+        answer = (r["answer"] or "").strip()
+        if not key or not answer:
+            continue
+        grouped_question.setdefault(key, []).append(r)
+        fp = (r["block_fingerprint"] or "").strip()
+        if fp:
+            grouped_fingerprint.setdefault(fp, []).append(r)
+
+    def build_entry(group_rows: List[sqlite3.Row], identity: str, question_key: str) -> Optional[Dict[str, Any]]:
+        if not group_rows:
+            return None
+        ordered = sorted(group_rows, key=lambda row: int(row["id"]))
+        recent = ordered[-recent_window:]
+        if len(recent) < min_required:
+            return None
+        counts: Dict[str, int] = {}
+        for row in recent:
+            ans = (row["answer"] or "").strip()
+            if not ans:
+                continue
+            counts[ans] = counts.get(ans, 0) + 1
+        if not counts:
+            return None
+        latest_answer = (recent[-1]["answer"] or "").strip()
+        if not latest_answer:
+            return None
+        # Prioriza o que o usuário fez por último; se ficou inconsistente,
+        # a confiança cai e o app abstém (skip seguro) em vez de clicar errado.
+        latest_count = counts.get(latest_answer, 0)
+        confidence = float(latest_count) / float(len(recent)) if recent else 0.0
+        return {
+            "id": identity,
+            "question_key": question_key,
+            "answer": latest_answer,
+            "confidence": confidence,
+            "total_recent": len(recent),
+            "counts_recent": counts,
+            "latest_id": int(recent[-1]["id"]),
+        }
+
+    entries_by_question: Dict[str, Dict[str, Any]] = {}
+    entries_by_fingerprint: Dict[str, Dict[str, Any]] = {}
+    for key, group_rows in grouped_question.items():
+        entry = build_entry(group_rows, identity=key, question_key=key)
+        if entry is not None:
+            entries_by_question[key] = entry
+    for fp, group_rows in grouped_fingerprint.items():
+        question_key = (group_rows[-1]["question_key"] or "").strip()
+        entry = build_entry(group_rows, identity=fp, question_key=question_key)
+        if entry is not None:
+            entries_by_fingerprint[fp] = entry
+    return {
+        "entries_by_question": entries_by_question,
+        "entries_by_fingerprint": entries_by_fingerprint,
+        "sample_count": len(rows),
+        "recent_window": recent_window,
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _predict_from_model(model: Dict[str, Any], req: LearningPredictIn) -> Dict[str, Any]:
+    options = [str(o).strip() for o in req.options if str(o).strip()]
+    options_l = {o.lower(): o for o in options}
+    entries_by_question = model.get("entries_by_question", {})
+    entries_by_fingerprint = model.get("entries_by_fingerprint", {})
+    if not isinstance(entries_by_question, dict):
+        entries_by_question = {}
+    if not isinstance(entries_by_fingerprint, dict):
+        entries_by_fingerprint = {}
+    if not entries_by_question and not entries_by_fingerprint:
+        return {"answer": "", "confidence": 0.0, "source": "no_model"}
+
+    qk = _normalize_question_key(req.questionText)
+    normalized_options = [str(o).strip().lower() for o in req.options if str(o).strip()]
+    fp_raw = f"{qk}|{(req.inputType or '').strip().upper()}|{bool(req.required)}|{'||'.join(normalized_options)}"
+    fp = _sha256_hex(fp_raw)[:24]
+
+    entry = entries_by_fingerprint.get(fp)
+    source = "model_fingerprint"
+    if entry is None:
+        entry = entries_by_question.get(qk)
+        source = "model_question"
+    if entry is None:
+        # fallback simples por similaridade textual de question_key
+        candidates = []
+        for k, v in entries_by_question.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            if qk and (qk in k or k in qk):
+                candidates.append((len(k), v))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            entry = candidates[0][1]
+            source = "model_question_partial"
+    if not isinstance(entry, dict):
+        return {"answer": "", "confidence": 0.0, "source": "no_entry"}
+
+    answer = str(entry.get("answer", "")).strip()
+    conf = float(entry.get("confidence", 0.0) or 0.0)
+    if not answer or conf < float(req.minConfidence):
+        return {"answer": "", "confidence": conf, "source": "abstain_low_confidence"}
+
+    if options_l and answer.lower() not in options_l:
+        # segurança: nunca prever opção que não está visível no bloco atual.
+        return {"answer": "", "confidence": conf, "source": "abstain_not_in_options"}
+
+    return {"answer": options_l.get(answer.lower(), answer), "confidence": conf, "source": source}
+
+
+def _sha256_hex(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 # --- App ---
 
 init_db()
@@ -487,6 +704,184 @@ def admin_approve(body: ApproveBody, _: None = Depends(_require_admin)) -> Dict[
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Email nao encontrado")
     return {"ok": True, "message": f"Aprovado: {e}"}
+
+
+# --- Learning from demonstrations (auth required) ---
+
+
+@app.post("/learning/demo", dependencies=[Depends(verify_inspect_auth)])
+def learning_demo(body: DemoExampleIn) -> Dict[str, Any]:
+    profile = body.profile.upper().strip()
+    question_text = body.questionText.strip()
+    question_key = _normalize_question_key(body.questionKey or body.questionText)
+    answer = body.answer.strip()
+    if not profile or not question_text or not question_key or not answer:
+        raise HTTPException(status_code=400, detail="invalid demonstration payload")
+    options = [str(o).strip() for o in body.options if str(o).strip()]
+    context_tokens = [str(t).strip().lower() for t in body.contextTokens if str(t).strip()]
+    ts = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO demonstrations (
+                profile, question_text, question_key, options_json, answer, input_type,
+                required, block_fingerprint, context_tokens_json, verified, source, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                profile,
+                question_text,
+                question_key,
+                json.dumps(options, ensure_ascii=False),
+                answer,
+                body.inputType.strip().upper(),
+                1 if body.required else 0,
+                body.blockFingerprint.strip()[:64],
+                json.dumps(context_tokens, ensure_ascii=False),
+                1 if body.verified else 0,
+                body.source.strip()[:40],
+                ts,
+            ),
+        )
+    return {"ok": True}
+
+
+@app.post("/learning/train", dependencies=[Depends(verify_inspect_auth)])
+def learning_train(body: LearningTrainIn) -> Dict[str, Any]:
+    profile = body.profile.upper().strip()
+    min_samples = max(1, int(body.minSamples))
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, question_key, answer, block_fingerprint
+            FROM demonstrations
+            WHERE profile = ? AND verified = 1
+            ORDER BY id ASC
+            """,
+            (profile,),
+        ).fetchall()
+        model = _build_policy_model(rows, min_samples=min_samples)
+        entries_q = model.get("entries_by_question", {})
+        entries_fp = model.get("entries_by_fingerprint", {})
+        version = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        # baseline metric: training coverage
+        distinct_questions = len({(r["question_key"] or "").strip() for r in rows if (r["question_key"] or "").strip()})
+        covered_questions = len(entries_q) if isinstance(entries_q, dict) else 0
+        metrics = {
+            "sample_count": len(rows),
+            "distinct_questions": distinct_questions,
+            "covered_questions": covered_questions,
+            "covered_fingerprints": len(entries_fp) if isinstance(entries_fp, dict) else 0,
+            "coverage": (float(covered_questions) / float(distinct_questions)) if distinct_questions > 0 else 0.0,
+            "min_samples": min_samples,
+        }
+        conn.execute("UPDATE model_versions SET is_active = 0 WHERE profile = ?", (profile,))
+        conn.execute(
+            """
+            INSERT INTO model_versions (profile, version, model_json, metrics_json, is_active, created_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            (
+                profile,
+                version,
+                json.dumps(model, ensure_ascii=False),
+                json.dumps(metrics, ensure_ascii=False),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+    return {"ok": True, "profile": profile, "version": version, "metrics": metrics}
+
+
+@app.post("/learning/predict", dependencies=[Depends(verify_inspect_auth)])
+def learning_predict(body: LearningPredictIn) -> Dict[str, Any]:
+    profile = body.profile.upper().strip()
+    with get_conn() as conn:
+        model = _load_active_model(conn, profile)
+    if not model:
+        return {"answer": "", "confidence": 0.0, "source": "no_model", "modelVersion": ""}
+    pred = _predict_from_model(model, body)
+    return {
+        "answer": pred.get("answer", ""),
+        "confidence": float(pred.get("confidence", 0.0) or 0.0),
+        "source": str(pred.get("source", "model")),
+        "modelVersion": str(model.get("_version", "")),
+    }
+
+
+@app.get("/learning/evaluate/{profile}", dependencies=[Depends(verify_inspect_auth)])
+def learning_evaluate(profile: str) -> Dict[str, Any]:
+    p = profile.upper().strip()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, question_key, answer, options_json
+            FROM demonstrations
+            WHERE profile = ? AND verified = 1
+            ORDER BY id ASC
+            """,
+            (p,),
+        ).fetchall()
+        model = _load_active_model(conn, p)
+    if not rows:
+        return {"profile": p, "samples": 0, "accuracy": 0.0, "abstain_rate": 1.0}
+    if not model:
+        return {"profile": p, "samples": len(rows), "accuracy": 0.0, "abstain_rate": 1.0}
+    ok = 0
+    abstain = 0
+    for r in rows:
+        options = []
+        try:
+            options = json.loads(r["options_json"] or "[]")
+            if not isinstance(options, list):
+                options = []
+        except json.JSONDecodeError:
+            options = []
+        req = LearningPredictIn(
+            profile=p,
+            questionText=r["question_key"] or "",
+            options=[str(o) for o in options if str(o).strip()],
+            inputType="UNKNOWN",
+            required=False,
+            contextTokens=[],
+            minConfidence=0.0,
+        )
+        pred = _predict_from_model(model, req)
+        ans = str(pred.get("answer", "") or "").strip()
+        if not ans:
+            abstain += 1
+            continue
+        if ans.lower() == str(r["answer"] or "").strip().lower():
+            ok += 1
+    total = len(rows)
+    attempted = total - abstain
+    acc = float(ok) / float(attempted) if attempted > 0 else 0.0
+    return {
+        "profile": p,
+        "samples": total,
+        "attempted": attempted,
+        "accuracy": acc,
+        "abstain_rate": float(abstain) / float(total) if total > 0 else 1.0,
+        "modelVersion": str(model.get("_version", "")),
+    }
+
+
+@app.post("/admin/learning/reset/{profile}")
+def admin_learning_reset_profile(profile: str, _: None = Depends(_require_admin)) -> Dict[str, Any]:
+    p = profile.upper().strip()
+    if not p:
+        raise HTTPException(status_code=400, detail="profile vazio")
+    with get_conn() as conn:
+        demos = conn.execute("DELETE FROM demonstrations WHERE profile = ?", (p,)).rowcount
+        models = conn.execute("DELETE FROM model_versions WHERE profile = ?", (p,)).rowcount
+    return {"ok": True, "profile": p, "deleted_demonstrations": demos, "deleted_models": models}
+
+
+@app.post("/admin/learning/reset-all")
+def admin_learning_reset_all(_: None = Depends(_require_admin)) -> Dict[str, Any]:
+    with get_conn() as conn:
+        demos = conn.execute("DELETE FROM demonstrations").rowcount
+        models = conn.execute("DELETE FROM model_versions").rowcount
+    return {"ok": True, "profile": "ALL", "deleted_demonstrations": demos, "deleted_models": models}
 
 
 # --- Inspect (auth: JWT, bearer estatico, ou nenhum em dev) ---
